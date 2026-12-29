@@ -1,0 +1,9 @@
+# Scan results hold private details. Never commit them.
+scan-records/
+claude-scan_*
+*_EVIDENCE.zip
+
+__pycache__/
+*.pyc
+.DS_Store
+.claude/
