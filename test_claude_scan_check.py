@@ -22,7 +22,7 @@ OLD = launch("19.9903.1", "2026-12-01")
 
 
 class ScanTest(unittest.TestCase):
-    def scan(self, code, *expected, records=None, logs=None, module=False, data=True, zipped=None):
+    def scan(self, code, *expected, records=None, logs=None, module=False, data=True, zipped=None, links=None):
         """Scan a made-up home folder, then check the exit code, output and saved files."""
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out:
             home = Path(tmp).resolve()
@@ -37,6 +37,9 @@ class ScanTest(unittest.TestCase):
                 (folder / name).write_text(content if isinstance(content, str) else json.dumps(content))
             for name, content in ({"main.log": OLD} if logs is None else logs).items():
                 (log_dir / name).write_text(content)
+            for name, content in (links or {}).items():
+                (home / name).write_text(content)
+                (log_dir / name).symlink_to(home / name)
             (res / "app.asar").write_bytes(b"x umber-finch x" if module else b"x")
             (res.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "1.2.3"}))
 
@@ -89,6 +92,12 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(manifest["could_not_copy"], [])
         for f in manifest["files"]:
             self.assertEqual(hashlib.sha256(self.bundle[f["file"]]).hexdigest(), f["sha256"])
+
+    def test_links_are_not_followed(self):
+        self.scan(1, "private.txt: is a link", records={"umber-finch.json": {"a": 1}},
+                  links={"private.txt": "unrelated"}, zipped=True)
+        self.assertFalse(self.bundled("private.txt"))
+        self.assertIn("is a link", self.bundle["manifest.json"].decode())
 
     def test_mentions_are_saved_but_are_not_proof(self):
         say = "2026-12-26 10:00:06 [info] title: "

@@ -294,6 +294,10 @@ def build_zip(target, rep, header, home, folders):
         for path in dict.fromkeys([*files, Path(__file__).resolve()]):
             if not path.exists() and path.name in ("fcache", "ant-did"):
                 continue
+            if path.is_symlink():
+                # A link could pull an unrelated private file into the zip.
+                failed.append(f"{path}: is a link to {os.readlink(path)}, not followed")
+                continue
             try:
                 info = path.stat()
                 digest, size = hashlib.sha256(), 0
@@ -301,7 +305,8 @@ def build_zip(target, rep, header, home, folders):
                 entry = zipfile.ZipInfo(name, dt.datetime.fromtimestamp(info.st_mtime).timetuple()[:6])
                 entry.compress_type = zipfile.ZIP_DEFLATED
                 entry.external_attr = 0o600 << 16
-                with open(path, "rb") as src, z.open(entry, "w", force_zip64=True) as dst:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as src, z.open(entry, "w", force_zip64=True) as dst:
                     for chunk in iter(lambda: src.read(1 << 20), b""):
                         digest.update(chunk)  # hash exactly the bytes that are stored
                         dst.write(chunk)
