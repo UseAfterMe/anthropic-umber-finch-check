@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Did Claude Desktop's "Umber Finch" device check run on this Mac?
+"""Did Claude Desktop's "Umber Finch" device check run on this computer?
 
-Usage: python3 claude_scan_check.py [--out FOLDER] [--home /Users/NAME] [--app /path/Claude.app]
+Works on macOS and Windows.
+Usage:  macOS    python3 claude_scan_check.py
+        Windows  py claude_scan_check.py
+Options: [--out FOLDER] [--home FOLDER] [--app FOLDER]
 
 Every scan saves a text log in "scan-records" next to this script (or in --out).
 If anything Umber Finch is found, including a mere mention in Claude's logs, it
@@ -43,7 +46,7 @@ LEVELS = {
     1: "IT STARTED. The check was switched on, but nothing shows the module was unlocked.",
     2: "IT WAS ACTIVATED. The module was unlocked or started. Whether a report was\n"
        "  accepted is not shown.",
-    3: "IT RAN, and the server accepted a report from this Mac.",
+    3: "IT RAN, and the server accepted a report from this computer.",
 }
 FIRST_AFFECTED_DAY = "2026-12-15"
 STAMP = r"^(20\d\d-\d\d-\d\d \d\d:\d\d:\d\d) \[\w+\]\s+"
@@ -78,6 +81,17 @@ def when(seconds):
 def open_text(path):
     opener = gzip.open if path.suffix == ".gz" else open
     return opener(path, "rt", encoding="utf-8", errors="replace")
+
+
+def app_details(app):
+    """Return (version, resources folder, extra files) for a macOS or Windows copy of the app."""
+    if (app / "Contents").is_dir():
+        info = app / "Contents/Info.plist"
+        with open(info, "rb") as f:
+            return plistlib.load(f).get("CFBundleShortVersionString", "?"), app / "Contents/Resources", [info]
+    # Windows keeps the version in a folder name: app-1.2.3 or Claude_1.2.3.0_x64__...
+    found = re.findall(r"(?:app-|Claude_)(\d+\.\d+\.\d+)", str(app))
+    return found[-1] if found else "unknown version", app / "resources", []
 
 
 def file_contains(path, needle):
@@ -118,9 +132,7 @@ def check_apps(rep, apps):
         rep.say("  none found")
     for app in apps:
         try:
-            with open(app / "Contents/Info.plist", "rb") as f:
-                version = plistlib.load(f).get("CFBundleShortVersionString", "?")
-            resources = app / "Contents/Resources"
+            version, resources, extra = app_details(app)
             modules = [p for p in resources.rglob("umber-finch*") if p.is_file()]
             in_asar = file_contains(resources / "app.asar", b"umber-finch")
         except (OSError, ValueError, plistlib.InvalidFileException) as e:
@@ -128,10 +140,17 @@ def check_apps(rep, apps):
             continue
         present = bool(modules or in_asar)
         if present:
-            rep.save(f"{app} contains the module", app / "Contents/Info.plist",
-                     resources / "app.asar", *modules)
+            rep.save(f"{app} contains the module", *extra, resources / "app.asar", *modules)
         state = "CONTAINS the module" if present else "does not contain the module"
         rep.say(f"  {version} {state}: {app}")
+
+
+def holds_no_data(names):
+    """Windows only: a folder of profile folders, or just the note left when the data moved."""
+    if any(n == "fcache" or n.lower().startswith("umber-finch") for n in names):
+        return False
+    return (any(re.match(r"(anthropicpbc\.)?claude_", n, re.IGNORECASE) for n in names)
+            or all(n.startswith(".user-data-left") for n in names))
 
 
 def check_records(rep, folders):
@@ -143,7 +162,7 @@ def check_records(rep, folders):
         except OSError as e:
             rep.gap(f"could not read {folder}: {e.strerror}")
             continue
-        if not names:
+        if holds_no_data(names):  # also true for an empty folder
             continue
         read_any = True
         hits = sorted(n for n in names if n.lower().startswith("umber-finch"))
@@ -171,11 +190,11 @@ def check_records(rep, folders):
         rep.gap("no Claude Desktop data folder could be read")
 
 
-def read_logs(rep, folder):
+def read_logs(rep, folders):
     """Return (launches, umber lines, versions in upgrade lines, first log time, mentions)."""
     launches, umber, upgrades, first, mentions = [], [], set(), None, {}
     parsed = []
-    paths = sorted(folder.rglob("*.log*")) if folder.is_dir() else []
+    paths = [p for folder in folders for p in sorted(folder.rglob("*.log*")) if p.is_file()]
     for path in paths:
         is_main = re.match(r"main\d*\.", path.name) is not None
         begin, events = None, []
@@ -219,14 +238,21 @@ def read_logs(rep, folder):
                     run["version"] = run["version"] or value
                 else:
                     run["helpers"] += 1
-    return launches, sorted(set(umber)), upgrades, first, mentions
+    # Windows can keep a copy of the same logs in two folders, so count each launch once.
+    unique = {}
+    for run in launches:
+        kept = unique.setdefault(run["start"], run)
+        kept["version"] = kept["version"] or run["version"]
+        kept["end"] = max(kept["end"], run["end"])
+        kept["helpers"] = max(kept["helpers"], run["helpers"])
+    return list(unique.values()), sorted(set(umber)), upgrades, first, mentions
 
 
-def check_logs(rep, folder):
+def check_logs(rep, folders):
     rep.say("\nLOGS")
-    launches, umber, upgrades, first, mentions = read_logs(rep, folder)
+    launches, umber, upgrades, first, mentions = read_logs(rep, folders)
     if first is None:
-        rep.gap(f"no usable main.log in {folder}")
+        rep.gap("no usable main.log in " + (", ".join(map(str, folders)) or "any Claude logs folder"))
     else:
         rep.say(f"  go back to {first}; {len(launches)} app launches recorded")
         if first[:10] > FIRST_AFFECTED_DAY:
@@ -267,28 +293,31 @@ def utc(seconds):
 
 
 def scan_header(started):
+    mac = platform.mac_ver()[0]
+    system = f"macOS {mac}" if mac else f"{platform.system()} {platform.version()}"
     return ["CLAUDE DESKTOP UMBER FINCH SCAN",
             f"  scanned:  {started.isoformat(timespec='seconds')}",
-            f"  computer: {platform.node()} (macOS {platform.mac_ver()[0] or 'unknown'}, {platform.machine()})",
+            f"  computer: {platform.node()} ({system}, {platform.machine()})",
             f"  account:  {getpass.getuser()}",
             f"  scanner:  {Path(__file__).name}, SHA-256 {sha256(__file__)}", ""]
 
 
 def create_private(path):
-    """Create a new file only this account can read. Never overwrites."""
-    return os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600), "w+b")
+    """Create a new file. Never overwrites. On macOS only this account can read it;
+    Windows ignores the 0600 and applies the containing folder's permissions."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
+    return os.fdopen(os.open(path, flags, 0o600), "w+b")
 
 
-def build_zip(target, rep, header, home, folders):
+def build_zip(target, rep, header, folders, logs, updates):
     """Copy the evidence into a zip. Returns the files that could not be copied."""
-    library = home / "Library"
     files = list(rep.files)
     for folder in folders:
         # Not the whole folder: it also holds cookies, sign-in data and conversations.
         files += [folder / "fcache", folder / "ant-did"]
-    for folder in [library / "Logs/Claude", *library.glob("Caches/com.anthropic.claudefordesktop.ShipIt")]:
-        files += [p for p in sorted(folder.rglob("*"))
-                  if p.is_file() and (folder.name == "Claude" or p.name.startswith("ShipIt"))]
+    for folder in logs:
+        files += [p for p in sorted(folder.rglob("*")) if p.is_file()]
+    files += updates
     manifest, failed = [], []
     with create_private(target) as raw, zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as z:
         for path in dict.fromkeys([*files, Path(__file__).resolve()]):
@@ -301,11 +330,12 @@ def build_zip(target, rep, header, home, folders):
             try:
                 info = path.stat()
                 digest, size = hashlib.sha256(), 0
-                name = "files/" + str(path).lstrip("/")
+                # C:\Users\... becomes files/C/Users/..., so the zip opens on any system.
+                name = "/".join(["files", *re.findall(r"\w+", path.drive), *path.parts[1:]])
                 entry = zipfile.ZipInfo(name, dt.datetime.fromtimestamp(info.st_mtime).timetuple()[:6])
                 entry.compress_type = zipfile.ZIP_DEFLATED
                 entry.external_attr = 0o600 << 16
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
                 with os.fdopen(fd, "rb") as src, z.open(entry, "w", force_zip64=True) as dst:
                     for chunk in iter(lambda: src.read(1 << 20), b""):
                         digest.update(chunk)  # hash exactly the bytes that are stored
@@ -336,9 +366,9 @@ def build_zip(target, rep, header, home, folders):
     return failed
 
 
-def save_results(rep, out, started, home, folders):
+def save_results(rep, out, started, *places):
     out.mkdir(parents=True, exist_ok=True)
-    computer = re.sub(r"[^A-Za-z0-9-]+", "-", platform.node().split(".")[0]) or "mac"
+    computer = re.sub(r"[^A-Za-z0-9-]+", "-", platform.node().split(".")[0]) or "computer"
     stem = f"claude-scan_{computer}_{started.strftime('%Y%m%d-%H%M%S')}"
     header = scan_header(started)
     problem = None
@@ -346,7 +376,7 @@ def save_results(rep, out, started, home, folders):
     if rep.reasons:
         target = out / f"{stem}_EVIDENCE.zip"
         try:
-            failed = build_zip(target, rep, header, home, folders)
+            failed = build_zip(target, rep, header, *places)
             rep.say(f"  evidence: {target}")
             rep.say(f"  zip SHA-256: {sha256(target)}")
             rep.say("  why: " + "; ".join(rep.reasons))
@@ -367,35 +397,98 @@ def save_results(rep, out, started, home, folders):
 
 
 def existing(paths):
-    return list(dict.fromkeys(p for p in paths if p.exists()))
+    found = []
+    for p in paths:
+        try:
+            if p.exists():
+                found.append(p)
+        except OSError:  # no permission to look
+            pass
+    return list(dict.fromkeys(found))
+
+
+def mac_places(home):
+    """Return (app copies, data folders, log folders, updater files)."""
+    library = home / "Library"
+    apps = [Path("/Applications/Claude.app"), home / "Applications/Claude.app"]
+    for cache in library.glob("Caches/com.anthropic.claudefordesktop*"):
+        apps += cache.glob("**/Claude.app")
+    return (apps, [p for p in library.glob("Application Support/Claude*") if p.is_dir()],
+            [library / "Logs/Claude"],
+            [p for p in library.glob("Caches/com.anthropic.claudefordesktop.ShipIt/**/ShipIt*") if p.is_file()])
+
+
+def windows_places(local, roaming):
+    """The same for Windows, where the data folder has moved between versions and
+    Microsoft Store style installs keep their own copy under Packages."""
+    packages = list(local.glob("Packages/*Claude_*/LocalCache"))
+    data = [roaming / "Claude", *(p / "Roaming/Claude" for p in packages)]
+    logs = []
+    for base in [local, *(p / "Local" for p in packages)]:
+        data += [base / "Claude-Data", *base.glob("Claude-Data/*[Cc]laude_*")]
+        logs.append(base / "Claude/logs")
+    logs += [d / "logs" for d in data]
+    squirrel = local / "AnthropicClaude"
+    return ([p for p in squirrel.glob("app-*") if p.is_dir()], [d for d in existing(data) if d.is_dir()],
+            [d for d in existing(logs) if d.is_dir()], list(squirrel.glob("*.log")))
+
+
+def store_apps():
+    """Windows Store style installs. The registry lists them without needing admin rights."""
+    import winreg
+    apps = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\Local Settings\Software\Microsoft"
+                            r"\Windows\CurrentVersion\AppModel\Repository\Packages") as packages:
+            for i in range(winreg.QueryInfoKey(packages)[0]):
+                name = winreg.EnumKey(packages, i)
+                if re.match(r"(AnthropicPBC\.)?Claude_", name, re.IGNORECASE):
+                    try:
+                        with winreg.OpenKey(packages, name) as package:
+                            apps.append(Path(winreg.QueryValueEx(package, "PackageRootFolder")[0]) / "app")
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return apps
+
+
+def find_places(home):
+    """home is None for the current account. Another folder may be a copy from either system."""
+    if home is None:
+        home = Path.home().resolve()
+        if os.name != "nt":
+            return home, mac_places(home)
+        local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local").resolve()
+        roaming = Path(os.environ.get("APPDATA") or home / "AppData/Roaming").resolve()
+        apps, *rest = windows_places(local, roaming)
+        return home, (apps + store_apps(), *rest)
+    home = home.resolve()
+    if (home / "AppData").is_dir():
+        return home, windows_places(home / "AppData/Local", home / "AppData/Roaming")
+    return home, mac_places(home)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Check whether Umber Finch ran on this Mac.")
-    ap.add_argument("--home", type=Path, default=Path.home(), help="home folder to check")
-    ap.add_argument("--app", type=Path, action="append", help="Claude.app to check")
+    ap = argparse.ArgumentParser(description="Check whether Umber Finch ran on this computer.")
+    ap.add_argument("--home", type=Path, help="home folder to check (default: yours)")
+    ap.add_argument("--app", type=Path, action="append",
+                    help="app to check: Claude.app, or on Windows the folder that contains 'resources'")
     ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "scan-records",
                     help="where to save the log and any evidence zip")
     args = ap.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # older Windows consoles can't show every character
     started = dt.datetime.now().astimezone()
-    home = args.home.resolve()
-    library = home / "Library"
+    home, (apps, folders, logs, updates) = find_places(args.home)
     rep = Report(home)
 
-    apps = args.app or [Path("/Applications/Claude.app"), home / "Applications/Claude.app"]
-    caches = library / "Caches"
-    if caches.is_dir():
-        for cache in caches.glob("com.anthropic.claudefordesktop*"):
-            apps += cache.glob("**/Claude.app")
-    support = library / "Application Support"
-    folders = [p for p in support.glob("Claude*") if p.is_dir()] if support.is_dir() else []
-
-    check_apps(rep, existing(apps))
+    check_apps(rep, existing(args.app or apps))
     check_records(rep, folders)
-    affected = check_logs(rep, library / "Logs/Claude")
+    affected = check_logs(rep, logs)
     code = verdict(rep, affected)
     try:
-        save_results(rep, args.out.resolve(), started, home, folders)
+        save_results(rep, args.out.resolve(), started, folders, logs, updates)
     except (OSError, ValueError, zipfile.BadZipFile) as e:
         print(f"\nSAVING FAILED, do not rely on the saved files: {e}", file=sys.stderr)
         return 3

@@ -1,6 +1,7 @@
 """Tests using made-up files. Run: python3 -m unittest"""
 import hashlib
 import json
+import os
 import plistlib
 import subprocess
 import sys
@@ -8,6 +9,9 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
+
+import claude_scan_check
 
 SCRIPT = Path(__file__).with_name("claude_scan_check.py")
 SECRET = "do-not-print-me"
@@ -22,13 +26,15 @@ OLD = launch("19.9903.1", "2026-12-01")
 
 
 class ScanTest(unittest.TestCase):
-    def scan(self, code, *expected, records=None, logs=None, module=False, data=True, zipped=None, links=None):
+    def scan(self, code, *expected, records=None, logs=None, module=False, data=True, zipped=None, links=None,
+             data_at="Library/Application Support/Claude", logs_at="Library/Logs/Claude", app_at=None):
         """Scan a made-up home folder, then check the exit code, output and saved files."""
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as out:
             home = Path(tmp).resolve()
-            folder = home / "Library/Application Support/Claude"
-            log_dir = home / "Library/Logs/Claude"
-            res = home / "Claude.app/Contents/Resources"
+            folder = home / data_at
+            log_dir = home / logs_at
+            app = home / (app_at or "Claude.app")
+            res = app / ("resources" if app_at else "Contents/Resources")
             for d in (folder, log_dir, res):
                 d.mkdir(parents=True)
             if data:
@@ -36,24 +42,26 @@ class ScanTest(unittest.TestCase):
             for name, content in (records or {}).items():
                 (folder / name).write_text(content if isinstance(content, str) else json.dumps(content))
             for name, content in ({"main.log": OLD} if logs is None else logs).items():
-                (log_dir / name).write_text(content)
+                (log_dir / name).write_text(content, encoding="utf-8")
             for name, content in (links or {}).items():
                 (home / name).write_text(content)
                 (log_dir / name).symlink_to(home / name)
             (res / "app.asar").write_bytes(b"x umber-finch x" if module else b"x")
-            (res.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "1.2.3"}))
+            if not app_at:
+                (res.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "1.2.3"}))
 
             before = sorted((str(p), p.stat().st_mtime_ns) for p in home.rglob("*"))
             r = subprocess.run([sys.executable, "-I", SCRIPT, "--home", home,
-                                "--app", home / "Claude.app", "--out", out],
+                                "--out", out, *([] if app_at else ["--app", app])],
                                capture_output=True, text=True)
             after = sorted((str(p), p.stat().st_mtime_ns) for p in home.rglob("*"))
 
             logs_saved, zips = list(Path(out).glob("*.txt")), list(Path(out).glob("*.zip"))
             self.assertEqual(len(logs_saved), 1, r.stderr)
-            saved = logs_saved[0].read_text()
+            saved = logs_saved[0].read_text(encoding="utf-8")
             self.assertIn(r.stdout.strip(), saved)
-            self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in logs_saved + zips))
+            if os.name != "nt":  # Windows uses the folder's permissions instead
+                self.assertTrue(all(p.stat().st_mode & 0o077 == 0 for p in logs_saved + zips))
             if zipped is not None:
                 self.assertEqual(len(zips), int(zipped))
             self.bundle = {}
@@ -93,6 +101,7 @@ class ScanTest(unittest.TestCase):
         for f in manifest["files"]:
             self.assertEqual(hashlib.sha256(self.bundle[f["file"]]).hexdigest(), f["sha256"])
 
+    @unittest.skipIf(os.name == "nt", "creating links on Windows needs extra rights")
     def test_links_are_not_followed(self):
         self.scan(1, "private.txt: is a link", records={"umber-finch.json": {"a": 1}},
                   links={"private.txt": "unrelated"}, zipped=True)
@@ -162,6 +171,61 @@ class ScanTest(unittest.TestCase):
         self.scan(2, "could not be read", records={"umber-finch-2.json": "{nope"})
         up = "2026-12-28 10:00:00 [info] [updater] Version changed since last launch: 20.3155.1 → 20.3155.2\n"
         self.scan(2, "launches are missing", logs={"main.log": OLD + up})
+
+    # Windows
+
+    WINDOWS = {"data_at": "AppData/Roaming/Claude", "logs_at": "AppData/Roaming/Claude/logs",
+               "app_at": "AppData/Local/AnthropicClaude/app-20.3155.1"}
+
+    def test_windows_scan(self):
+        line = "2026-12-26 10:00:06 [info] [umber-finch] worker forked\n"
+        self.scan(0, "20.3155.1 does not contain", "very probably never ran",
+                  logs={"main.log": OLD + launch("20.3155.1")}, zipped=False, **self.WINDOWS)
+        self.scan(1, "IT RAN", "20.3155.1 CONTAINS", records={"umber-finch-3.json": {"a": SECRET}, "Cookies": "x"},
+                  logs={"main.log": OLD + line}, module=True, zipped=True, **self.WINDOWS)
+        self.assertTrue(self.bundled("app.asar") and self.bundled("main.log"))
+        self.assertFalse(self.bundled("Cookies"), "sign-in data must stay out")
+
+    def test_windows_data_locations(self):
+        store = "AppData/Local/Packages/Claude_x/LocalCache/"
+        for data_at, logs_at in ((store + "Roaming/Claude", store + "Roaming/Claude/logs"),
+                                 ("AppData/Local/Claude-Data", "AppData/Local/Claude/logs"),
+                                 ("AppData/Local/Claude-Data/claude_x", "AppData/Local/Claude-Data/claude_x/logs"),
+                                 (store + "Local/Claude-Data/Claude_x", store + "Local/Claude/logs")):
+            where = {**self.WINDOWS, "data_at": data_at, "logs_at": logs_at}
+            self.scan(0, "no affected version ever running", **where)
+            self.scan(1, "IT STARTED", records={"umber-finch.json": {"a": 1}}, **where)
+
+    def test_windows_leftover_folder_is_not_a_pass(self):
+        self.scan(2, "no Claude Desktop data folder", data=False, records={".user-data-left.claude_x": ""},
+                  **{**self.WINDOWS, "logs_at": "AppData/Local/Claude/logs"})
+
+    def test_same_logs_in_two_folders_count_once(self):
+        text = OLD + launch("20.3155.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = [Path(tmp, "a"), Path(tmp, "b")]
+            for folder in folders:
+                folder.mkdir()
+                (folder / "main.log").write_text(text)
+            launches = claude_scan_check.read_logs(claude_scan_check.Report(tmp), folders)[0]
+        self.assertEqual([(r["version"], r["helpers"]) for r in launches], [("19.9903.1", 1), ("20.3155.1", 1)])
+
+    def test_windows_store_apps(self):
+        class Key(str):
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+        names = ["Claude_20.3155.2.0_x64__abc", "Other_1.0.0.0_x64__abc"]
+        reg = mock.Mock(HKEY_CURRENT_USER="HKCU")
+        reg.OpenKey.side_effect = lambda _, name: Key(name)
+        reg.QueryInfoKey.return_value = (len(names), 0, 0)
+        reg.EnumKey.side_effect = lambda _, i: names[i]
+        reg.QueryValueEx.side_effect = lambda key, _: (f"/WindowsApps/{key}", 1)
+        with mock.patch.dict("sys.modules", winreg=reg):
+            apps = claude_scan_check.store_apps()
+            reg.OpenKey.side_effect = FileNotFoundError
+            self.assertEqual(claude_scan_check.store_apps(), [])
+        self.assertEqual(apps, [Path("/WindowsApps", names[0], "app")])
+        self.assertEqual(claude_scan_check.app_details(apps[0])[0], "20.3155.2")
 
 
 if __name__ == "__main__":
